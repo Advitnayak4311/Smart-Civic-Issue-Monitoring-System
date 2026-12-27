@@ -1,25 +1,123 @@
 // Shared Google Gemini REST client (zero external dependencies, uses Node built-in fetch)
 // Requires GEMINI_API_KEY in environment (server/.env locally or Render Environment Variables).
+// Automatically discovers live Flash models via ListModels so outdated model IDs never break.
 
-const DEFAULT_MODELS = [
+const STATIC_FALLBACK_MODELS = [
   "gemini-2.5-flash",
   "gemini-2.5-flash-lite",
   "gemini-2.0-flash",
-  "gemini-1.5-flash",
 ];
 
 let lastGeminiError = null;
+let lastGeminiAttempts = [];
 let lastWorkingModel = null;
+let cachedModels = null;
+let cachedModelsAt = 0;
+const MODELS_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+
+const redactSecrets = (text = "") =>
+  String(text).replace(/AQ\.[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]+/g, "[REDACTED]");
 
 export const getLastGeminiStatus = () => ({
   lastWorkingModel,
   lastGeminiError,
+  lastGeminiAttempts,
+  discoveredModels: cachedModels || [],
 });
 
 export const isGeminiConfigured = () => Boolean(process.env.GEMINI_API_KEY?.trim());
 
 export const getActiveGeminiModel = () =>
-  lastWorkingModel || process.env.GEMINI_MODEL?.trim() || DEFAULT_MODELS[0];
+  lastWorkingModel || process.env.GEMINI_MODEL?.trim() || cachedModels?.[0] || STATIC_FALLBACK_MODELS[0];
+
+/**
+ * Dynamically fetch models enabled for the configured GEMINI_API_KEY and rank Flash models first.
+ */
+export const discoverGeminiModels = async (apiKey) => {
+  const now = Date.now();
+  if (cachedModels && cachedModels.length > 0 && now - cachedModelsAt < MODELS_CACHE_TTL_MS) {
+    return cachedModels;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+
+  try {
+    const res = await fetch("https://generativelanguage.googleapis.com/v1beta/models", {
+      headers: { "x-goog-api-key": apiKey },
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      lastGeminiError = {
+        model: "ListModels",
+        status: res.status,
+        message: redactSecrets(errText).slice(0, 300),
+        at: new Date().toISOString(),
+      };
+      return STATIC_FALLBACK_MODELS;
+    }
+
+    const data = await res.json();
+    const models = Array.isArray(data?.models) ? data.models : [];
+
+    // Keep text+vision Gemini models that support generateContent (exclude embeddings, tts, image-gen, robotics, audio-only)
+    const usable = models
+      .filter((m) => {
+        const methods = m?.supportedGenerationMethods || [];
+        const name = (m?.name || "").toLowerCase();
+        if (!methods.includes("generateContent")) return false;
+        if (!name.includes("gemini")) return false;
+        if (
+          name.includes("embedding") ||
+          name.includes("tts") ||
+          name.includes("imagen") ||
+          name.includes("veo") ||
+          name.includes("audio") ||
+          name.includes("robotics") ||
+          name.includes("computer-use")
+        ) {
+          return false;
+        }
+        return true;
+      })
+      .map((m) => m.name.replace(/^models\//, ""));
+
+    // Rank: prefer non-preview flash models (newest version first), then flash-lite, then other flash, then pro
+    const scoreModel = (name) => {
+      const n = name.toLowerCase();
+      let score = 0;
+      if (n.includes("flash")) score += 100;
+      if (n.includes("lite")) score -= 10;
+      if (n.includes("exp") || n.includes("preview") || n.includes("thinking")) score -= 25;
+      if (n.includes("pro")) score -= 40;
+      // Extract numeric version (e.g. 2.5, 3.0, 3.5, 3.6)
+      const vMatch = n.match(/gemini-(\d+(?:\.\d+)?)/);
+      if (vMatch) score += parseFloat(vMatch[1]) * 10;
+      return score;
+    };
+
+    const ranked = Array.from(new Set(usable)).sort((a, b) => scoreModel(b) - scoreModel(a));
+
+    if (ranked.length > 0) {
+      cachedModels = ranked.slice(0, 8);
+      cachedModelsAt = now;
+      return cachedModels;
+    }
+  } catch (err) {
+    clearTimeout(timer);
+    lastGeminiError = {
+      model: "ListModels",
+      status: 0,
+      message: err.name === "AbortError" ? "Timeout" : err.message,
+      at: new Date().toISOString(),
+    };
+  }
+
+  return STATIC_FALLBACK_MODELS;
+};
 
 /**
  * Parse a data URL ("data:image/jpeg;base64,...") into a Gemini inlineData part.
@@ -50,7 +148,6 @@ export const safeParseJson = (text) => {
   try {
     return JSON.parse(trimmed);
   } catch {
-    // Strip ```json ... ``` wrappers if present
     const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
     if (fenceMatch) {
       try {
@@ -60,7 +157,6 @@ export const safeParseJson = (text) => {
       }
     }
 
-    // Extract first JSON object from free-form text
     const start = trimmed.indexOf("{");
     const end = trimmed.lastIndexOf("}");
     if (start !== -1 && end > start) {
@@ -75,7 +171,7 @@ export const safeParseJson = (text) => {
 };
 
 /**
- * Call Google Gemini generateContent endpoint with automatic model fallback and timeout.
+ * Call Google Gemini generateContent endpoint with dynamic model discovery, fallback, and timeout.
  * Returns { text, model } on success, or null if not configured / failed.
  */
 export const callGemini = async ({
@@ -90,10 +186,15 @@ export const callGemini = async ({
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) return null;
 
+  const discovered = await discoverGeminiModels(apiKey);
   const customModel = process.env.GEMINI_MODEL?.trim();
-  const modelsToTry = customModel
-    ? [customModel, ...DEFAULT_MODELS.filter((m) => m !== customModel)]
-    : DEFAULT_MODELS;
+  const candidates = [];
+  if (customModel) candidates.push(customModel);
+  if (lastWorkingModel && !candidates.includes(lastWorkingModel)) candidates.push(lastWorkingModel);
+  for (const m of discovered) {
+    if (!candidates.includes(m)) candidates.push(m);
+  }
+  const modelsToTry = candidates.slice(0, 5);
 
   // Build request contents
   let requestContents = contents;
@@ -120,6 +221,8 @@ export const callGemini = async ({
     };
   }
 
+  const attempts = [];
+
   for (const model of modelsToTry) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -140,11 +243,13 @@ export const callGemini = async ({
 
       if (!res.ok) {
         const errText = await res.text().catch(() => "");
-        const sanitized = errText.replace(/AQ\.[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]+/g, "[REDACTED]").slice(0, 300);
+        const sanitized = redactSecrets(errText).slice(0, 260);
+        attempts.push({ model, status: res.status, message: sanitized });
         lastGeminiError = { model, status: res.status, message: sanitized, at: new Date().toISOString() };
+        lastGeminiAttempts = attempts;
         console.warn(`Gemini model ${model} returned HTTP ${res.status}:`, sanitized);
-        // Retry next model only if model is not found / overloaded / rate-limited
-        if ([404, 429, 500, 503].includes(res.status)) {
+        // Retry next model on not found / rate-limited / overloaded / unsupported param
+        if ([400, 404, 429, 500, 503].includes(res.status)) {
           continue;
         }
         return null;
@@ -160,13 +265,19 @@ export const callGemini = async ({
       if (text) {
         lastWorkingModel = model;
         lastGeminiError = null;
+        lastGeminiAttempts = [{ model, status: 200, message: "OK" }];
         return { text, model };
       }
+
+      attempts.push({ model, status: 200, message: "Empty response" });
       lastGeminiError = { model, status: 200, message: "Empty response from model", at: new Date().toISOString() };
+      lastGeminiAttempts = attempts;
     } catch (err) {
       clearTimeout(timer);
       const msg = err.name === "AbortError" ? "Timeout" : err.message;
+      attempts.push({ model, status: 0, message: msg });
       lastGeminiError = { model, status: 0, message: msg, at: new Date().toISOString() };
+      lastGeminiAttempts = attempts;
       console.warn(`Gemini call failed on ${model}:`, msg);
     }
   }
