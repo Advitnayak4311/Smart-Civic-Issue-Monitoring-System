@@ -20,6 +20,7 @@ import {
   calculateImpactScore,
 } from "../utils/scoreCalculator.js";
 import { resolveCoordinates } from "../utils/geoCoder.js";
+import { generateAiSummary } from "../utils/aiService.js";
 
 // Recognized legitimate Top-Level Domain (TLD) extensions
 export const VALID_TLDS = new Set([
@@ -511,9 +512,40 @@ export const createComplaint = async (req, res) => {
 
     const impact = calculateImpactScore(tempComplaintData);
 
-    // If impact score/level is High (e.g., close to hospital/school or high community density), elevate priority to High
-    const finalPriority = (impact.level === "High" || impact.level === "Critical") ? "High" : priority;
-    const finalSlaLimitHours = service?.slaHours || (finalPriority === "High" ? 24 : finalPriority === "Low" ? 72 : 48);
+    // AI Smart Summarization, Severity & Emergency Hazard Triage (Gemini + safe rule-based fallback)
+    const aiTriage = await generateAiSummary(cleanRemarks, category, issue, safeImageUrl).catch(() => ({
+      summary: `${category} issue (${issue}) reported.`,
+      keywords: [],
+      severity: priority,
+      isEmergency: false,
+      emergencyType: "",
+      recommendedAction: "",
+    }));
+
+    const isAiEmergency = Boolean(aiTriage.isEmergency || req.body.aiIsEmergency);
+    const emergencyTypeLabel = isAiEmergency
+      ? (aiTriage.emergencyType || req.body.aiEmergencyType || "CRITICAL CIVIC EMERGENCY")
+      : "";
+
+    // If impact score/level is High or AI flags an emergency, elevate priority to High
+    const finalPriority = (impact.level === "High" || impact.level === "Critical" || isAiEmergency || aiTriage.severity === "High")
+      ? "High"
+      : priority;
+    const finalSlaLimitHours = isAiEmergency
+      ? Math.min(service?.slaHours || 12, 12)
+      : (service?.slaHours || (finalPriority === "High" ? 24 : finalPriority === "Low" ? 72 : 48));
+
+    const initialTimeline = isAiEmergency
+      ? [
+          {
+            stage: `AI EMERGENCY TRIAGE (${emergencyTypeLabel})`,
+            timestamp: new Date(),
+            officer: "Smart Civic AI Engine",
+            remarks: aiTriage.recommendedAction || "Flagged as high-urgency hazard for immediate dispatch.",
+            statusColor: "red",
+          },
+        ]
+      : [];
 
     const complaint = await Complaint.create({
       complaintId,
@@ -554,11 +586,22 @@ export const createComplaint = async (req, res) => {
       status: "Pending",
 
       // Phase 1 Scores & Duplicate Metadata
-      impactScore: impact.score,
-      impactLevel: impact.level,
+      impactScore: isAiEmergency ? Math.max(impact.score, 150) : impact.score,
+      impactLevel: isAiEmergency ? "Critical" : impact.level,
       isDuplicate,
       parentComplaint: parentId,
       supportCount: 1,
+
+      // Phase 5 AI Triage Metadata
+      isEmergency: isAiEmergency,
+      emergencyType: emergencyTypeLabel,
+      aiSummary: aiTriage.summary || "",
+      aiKeywords: Array.isArray(aiTriage.keywords) ? aiTriage.keywords : [],
+      aiSeverity: ["High", "Medium", "Low"].includes(aiTriage.severity) ? aiTriage.severity : finalPriority,
+      aiRecommendations: aiTriage.recommendedAction
+        ? [{ action: aiTriage.recommendedAction, confidence: aiTriage.aiPowered ? 90 : 70, accepted: false }]
+        : [],
+      timeline: initialTimeline,
     });
 
     // If submitted as duplicate anyway, link to parent complaint

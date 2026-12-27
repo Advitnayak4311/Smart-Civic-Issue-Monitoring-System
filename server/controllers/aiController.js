@@ -1,17 +1,32 @@
 import Complaint from "../models/Complaint.js";
+import ServiceConfig from "../models/ServiceConfig.js";
 import {
   processOfficerQuery,
   predictComplaintTrends,
   generateResourceAllocation,
   evaluateBeforeAfterImage,
+  analyzeComplaintImage,
+  processCitizenChat,
+  STANDARD_CIVIC_CATALOG,
 } from "../utils/aiService.js";
+import { getActiveGeminiModel, isGeminiConfigured } from "../utils/geminiClient.js";
 
-// 1. AI Officer Assistant NLP Query Handler
+// 0. AI Status Endpoint (lets frontend display live Gemini status)
+export const getAiStatus = async (req, res) => {
+  return res.status(200).json({
+    success: true,
+    aiEnabled: isGeminiConfigured(),
+    provider: "Google Gemini",
+    model: getActiveGeminiModel(),
+  });
+};
+
+// 1. AI Officer Assistant NLP Query Handler (Gemini + live MongoDB snapshot)
 export const queryOfficerAssistant = async (req, res) => {
   try {
     const { query } = req.body;
     const complaints = await Complaint.find().lean();
-    const result = processOfficerQuery(query, complaints);
+    const result = await processOfficerQuery(query, complaints);
 
     return res.status(200).json({
       success: true,
@@ -20,6 +35,87 @@ export const queryOfficerAssistant = async (req, res) => {
     });
   } catch (error) {
     console.error("AI Assistant Error:", error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// 1B. AI Vision Photo Analysis + Category/Department Verification & Auto-Correction
+export const analyzeComplaintPhoto = async (req, res) => {
+  try {
+    const { imageBase64, selectedCategory, selectedIssue } = req.body;
+    if (!imageBase64) {
+      return res.status(400).json({
+        success: false,
+        message: "Please provide imageBase64 for AI visual analysis.",
+      });
+    }
+
+    // Build merged catalog from MongoDB ServiceConfig + standard fallback catalog
+    const dbServices = await ServiceConfig.find({ isActive: true }).lean().catch(() => []);
+    const catalogMap = new Map();
+
+    for (const item of STANDARD_CIVIC_CATALOG) {
+      catalogMap.set(`${item.category}::${item.subcategory}`.toLowerCase(), item);
+    }
+    for (const s of dbServices) {
+      if (s?.category && s?.subcategory) {
+        catalogMap.set(`${s.category}::${s.subcategory}`.toLowerCase(), {
+          category: s.category,
+          subcategory: s.subcategory,
+          department: s.department || "General Department",
+          priority: s.priority || "Medium",
+        });
+      }
+    }
+
+    const analysis = await analyzeComplaintImage({
+      imageBase64,
+      selectedCategory,
+      selectedIssue,
+      catalog: Array.from(catalogMap.values()),
+    });
+
+    return res.status(200).json({
+      success: true,
+      analysis,
+    });
+  } catch (error) {
+    console.error("AI Photo Analysis Error:", error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// 1C. Real AI Citizen Chatbot (Gemini + live ticket lookup + multilingual)
+export const handleCitizenChat = async (req, res) => {
+  try {
+    const { message, history } = req.body;
+    if (!message || !String(message).trim()) {
+      return res.status(400).json({ success: false, message: "Message is required." });
+    }
+
+    // Automatically look up live complaint record if message mentions CIV-XXXXXXXX
+    let complaintRecord = null;
+    const idMatch = String(message).match(/CIV-\d+/i);
+    if (idMatch) {
+      const refId = idMatch[0].toUpperCase();
+      complaintRecord = await Complaint.findOne({
+        complaintId: new RegExp(`^${refId}$`, "i"),
+      }).lean();
+    }
+
+    const chatResult = await processCitizenChat({
+      message: String(message).trim(),
+      history: Array.isArray(history) ? history : [],
+      complaintRecord,
+    });
+
+    return res.status(200).json({
+      success: true,
+      ...chatResult,
+      complaint: complaintRecord || null,
+    });
+  } catch (error) {
+    console.error("Citizen AI Chat Error:", error);
     return res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -56,11 +152,24 @@ export const getResourceAllocations = async (req, res) => {
   }
 };
 
-// 4. AI Before & After Image Analysis API
+// 4. AI Before & After Image Analysis API (Gemini Vision + optional DB save)
 export const evaluateImageRepair = async (req, res) => {
   try {
-    const { beforeImage, afterImage } = req.body;
-    const result = evaluateBeforeAfterImage(beforeImage, afterImage);
+    const { beforeImage, afterImage, category, issue, complaintId } = req.body;
+    const result = await evaluateBeforeAfterImage(beforeImage, afterImage, { category, issue });
+
+    // Persist confidence score on ticket when complaintId is supplied
+    if (complaintId && result?.aiPowered && typeof result.repairScore === "number") {
+      await Complaint.findOneAndUpdate(
+        { $or: [{ complaintId }, ...(complaintId.match(/^[0-9a-fA-F]{24}$/) ? [{ _id: complaintId }] : [])] },
+        {
+          $set: {
+            aiRepairConfidence: result.confidence || 0,
+            aiSimilarityScore: result.repairScore || 0,
+          },
+        }
+      ).catch(() => {});
+    }
 
     return res.status(200).json({
       success: true,
@@ -78,7 +187,10 @@ export const triggerEmergencyOverride = async (req, res) => {
     const { complaintId, emergencyType } = req.body;
 
     const complaint = await Complaint.findOne({
-      $or: [{ _id: complaintId }, { complaintId: complaintId }],
+      $or: [
+        ...(String(complaintId).match(/^[0-9a-fA-F]{24}$/) ? [{ _id: complaintId }] : []),
+        { complaintId: complaintId },
+      ],
     });
 
     if (!complaint) {
@@ -130,4 +242,3 @@ export const getActiveEmergencies = async (req, res) => {
     return res.status(500).json({ success: false, message: error.message });
   }
 };
-
