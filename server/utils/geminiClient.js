@@ -74,8 +74,10 @@ export const discoverGeminiModels = async (apiKey) => {
           name.includes("embedding") ||
           name.includes("tts") ||
           name.includes("imagen") ||
+          name.includes("image") ||
           name.includes("veo") ||
           name.includes("audio") ||
+          name.includes("live") ||
           name.includes("robotics") ||
           name.includes("computer-use")
         ) {
@@ -85,17 +87,27 @@ export const discoverGeminiModels = async (apiKey) => {
       })
       .map((m) => m.name.replace(/^models\//, ""));
 
-    // Rank: prefer non-preview flash models (newest version first), then flash-lite, then other flash, then pro
+    // Rank fast, reliable, free-tier-friendly models FIRST:
+    // 1) *-flash-lite (ultra-fast, highest free quota, great vision & chat)
+    // 2) gemini-2.5-flash (proven fast & accurate)
+    // 3) gemini-3.x-flash (fallback, newer reasoning models can be slower)
     const scoreModel = (name) => {
       const n = name.toLowerCase();
       let score = 0;
-      if (n.includes("flash")) score += 100;
-      if (n.includes("lite")) score -= 10;
-      if (n.includes("exp") || n.includes("preview") || n.includes("thinking")) score -= 25;
-      if (n.includes("pro")) score -= 40;
-      // Extract numeric version (e.g. 2.5, 3.0, 3.5, 3.6)
       const vMatch = n.match(/gemini-(\d+(?:\.\d+)?)/);
-      if (vMatch) score += parseFloat(vMatch[1]) * 10;
+      const version = vMatch ? parseFloat(vMatch[1]) : 0;
+
+      if (n.includes("flash-lite")) {
+        score += 200 + version * 2;
+      } else if (n === "gemini-2.5-flash") {
+        score += 180;
+      } else if (n.includes("flash")) {
+        score += 120 + version;
+      } else if (n.includes("pro")) {
+        score += 40 + version;
+      }
+
+      if (n.includes("exp") || n.includes("preview") || n.includes("thinking")) score -= 30;
       return score;
     };
 
@@ -194,7 +206,7 @@ export const callGemini = async ({
   for (const m of discovered) {
     if (!candidates.includes(m)) candidates.push(m);
   }
-  const modelsToTry = candidates.slice(0, 5);
+  const modelsToTry = candidates.slice(0, 6);
 
   // Build request contents
   let requestContents = contents;
@@ -229,13 +241,23 @@ export const callGemini = async ({
 
     try {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+      const modelBody = {
+        ...body,
+        generationConfig: {
+          ...body.generationConfig,
+          // Disable slow hidden reasoning on 2.5/3.x Flash models so UI responds in 1-3 seconds
+          ...(model.includes("2.5-flash") || model.match(/gemini-3\.\d+-flash(?!-lite)/)
+            ? { thinkingConfig: { thinkingBudget: 0 } }
+            : {}),
+        },
+      };
       const res = await fetch(url, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "x-goog-api-key": apiKey,
         },
-        body: JSON.stringify(body),
+        body: JSON.stringify(modelBody),
         signal: controller.signal,
       });
 
