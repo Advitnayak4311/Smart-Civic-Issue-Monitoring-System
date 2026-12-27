@@ -139,11 +139,12 @@ const seedInitialServiceRules = async () => {
 
 export const connectDB = async () => {
   try {
-    const mongoUri = process.env.MONGODB_URI
-      ? `${process.env.MONGODB_URI.replace(/\/$/, "")}/SCMSC`
-      : "mongodb://127.0.0.1:27017/SCMSC";
+    const rawUri = process.env.MONGODB_URI?.trim();
+    const isRemote =
+      rawUri && !rawUri.includes("127.0.0.1") && !rawUri.includes("localhost");
+    const mongoUri = rawUri || "mongodb://127.0.0.1:27017/SCMSC";
 
-    console.log("Attempting database connection to:", mongoUri);
+    console.log("Attempting database connection...");
 
     mongoose.connection.once("connected", () => {
       console.log("Database Connected Successfully ✅");
@@ -152,11 +153,16 @@ export const connectDB = async () => {
       seedInitialServiceRules();
     });
 
-    // Set 2-second timeout for primary connection attempt
+    // Use a longer timeout for remote/cloud DBs (e.g. MongoDB Atlas) and avoid corrupting query params
     await mongoose.connect(mongoUri, {
-      serverSelectionTimeoutMS: 2000,
+      dbName: "SCMSC",
+      serverSelectionTimeoutMS: isRemote ? 10000 : 2000,
     });
   } catch (error) {
+    if (process.env.NODE_ENV === "production") {
+      console.error("Production MongoDB connection failed:", error.message);
+      throw error;
+    }
     console.log("Primary MongoDB Connection failed. Starting embedded in-memory MongoDB server...");
     try {
       const mongod = await MongoMemoryServer.create({

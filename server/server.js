@@ -30,12 +30,13 @@ app.use(express.json({ limit: "500mb" }));
 app.use(express.urlencoded({ limit: "500mb", extended: true }));
 app.use(cookieParser());
 
+// Enable CORS for web browsers, mobile apps (Capacitor/Cordova), and local network IP testing
 app.use(
   cors({
-    origin: [
-      "http://localhost:5173",
-      "http://192.168.137.219:5173",
-    ],
+    origin: (origin, callback) => {
+      // Allow requests with no origin (like mobile apps, Capacitor, curl) or any origin in dev
+      callback(null, true);
+    },
     credentials: true,
   })
 );
