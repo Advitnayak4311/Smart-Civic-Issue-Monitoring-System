@@ -377,6 +377,52 @@ reopenedAt: {
       },
     ],
 
+    // ==========================================
+    // Phase 6 - Photo Authenticity, Anti-Fraud & Location Verification Fields
+    // ==========================================
+    photoCaptureSource: {
+      type: String,
+      enum: ["live-camera", "gallery", "unknown"],
+      default: "unknown",
+    },
+
+    photoHash: {
+      type: String,
+      default: "",
+      index: true,
+    },
+
+    photoFingerprint: {
+      type: String,
+      default: "",
+      index: true,
+    },
+
+    photoTrustScore: {
+      type: Number,
+      default: 0,
+      min: 0,
+      max: 100,
+    },
+
+    photoTrustLevel: {
+      type: String,
+      enum: ["Verified Live", "Needs Review", "Suspicious"],
+      default: "Needs Review",
+    },
+
+    photoExif: {
+      hasExif: { type: Boolean, default: false },
+      latitude: { type: Number, default: null },
+      longitude: { type: Number, default: null },
+      capturedAt: { type: String, default: "" },
+      distanceMeters: { type: Number, default: null },
+      ageHours: { type: Number, default: null },
+      device: { type: String, default: "" },
+    },
+
+    photoVerificationFlags: [{ type: String }],
+
   },
   {
     timestamps: true,

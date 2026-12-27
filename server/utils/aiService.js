@@ -169,6 +169,7 @@ export const analyzeComplaintImage = async ({
   selectedCategory = "",
   selectedIssue = "",
   catalog = [],
+  localHour = null,
 }) => {
   const safeCatalog = Array.isArray(catalog) && catalog.length > 0 ? catalog : STANDARD_CIVIC_CATALOG;
 
@@ -214,7 +215,19 @@ Your job is to:
    - Set "matchesSelection": true ONLY if the citizen's selected category clearly matches what is visible in the photo (minor subcategory nuance inside the same category is okay if both fit, otherwise set false and recommend the best exact match).
    - If the photo clearly shows a DIFFERENT category/issue than selected (e.g., citizen picked "Roads & Infrastructure" but the photo shows garbage piles, streetlights, water pipe leak, or clogged drain), set "matchesSelection": false and return the EXACT correct Category, Issue, and Department.
 4. Detect safety emergencies (open manhole, hanging/live electric wire, sparking transformer, severe flooding, major pipe burst, fallen tree blocking road, burning waste).
-5. Write a clear, factual 1-2 sentence description the citizen can use to describe the photo.`;
+5. FORENSIC AUTHENTICITY CHECK (ANTI-FRAUD): Carefully detect whether this is a REAL, authentic, on-site outdoor photo taken in India — NOT:
+   - a screenshot (status bars, UI borders, browser frames)
+   - a photo taken of another phone/laptop/TV screen (moiré patterns, bezels, pixel grid, screen glare)
+   - a stock photo or image with watermarks (Shutterstock, Getty, iStock, Adobe, news channel logo, text overlay)
+   - an AI-generated / heavily edited synthetic image
+   - clearly foreign street signage / non-Indian license plates / Western suburban houses unlikely to match an Indian municipal complaint
+   - bright daylight scene claimed during night hours (or vice versa)
+6. Write a clear, factual 1-2 sentence description the citizen can use to describe the photo.`;
+
+  const timeNote =
+    localHour != null && !isNaN(Number(localHour))
+      ? `Current local hour reported by device: ${Number(localHour)}:00 (24h format).`
+      : "Current local hour: unknown.";
 
   const prompt = `OFFICIAL MUNICIPAL CATALOG (choose exact strings from this list):
 ${catalogLines}
@@ -222,6 +235,7 @@ ${catalogLines}
 CITIZEN'S CURRENT SELECTION:
 - Selected Category: "${selectedCategory || "Not selected yet"}"
 - Selected Issue: "${selectedIssue || "Not selected yet"}"
+- ${timeNote}
 
 Analyze the attached photo and respond with STRICT JSON ONLY using these exact keys:
 {
@@ -233,6 +247,10 @@ Analyze the attached photo and respond with STRICT JSON ONLY using these exact k
   "detectedPriority": "High" | "Medium" | "Low",
   "isEmergency": boolean,
   "emergencyType": string,
+  "isAuthenticPhoto": boolean,
+  "authenticityIssue": "none" | "screenshot_or_screen" | "stock_or_watermark" | "ai_generated" | "downloaded_or_edited" | "location_mismatch",
+  "authenticityReason": string,
+  "detectedLighting": "day" | "night" | "indoor" | "unclear",
   "suggestedDescription": string,
   "confidence": number,
   "reason": string,
@@ -242,6 +260,8 @@ Analyze the attached photo and respond with STRICT JSON ONLY using these exact k
 Rules:
 - "confidence" must be an integer from 0 to 100.
 - If "isValidCivicIssue" is false, explain briefly in "reason" (e.g., "This looks like a blurry photo / selfie / unrelated object") and keep "matchesSelection": false.
+- Set "isAuthenticPhoto": false whenever you spot a screenshot, screen bezel/pixel glare, stock watermark, news logo, AI artifacts, or clearly non-Indian road signage. Otherwise set "isAuthenticPhoto": true and "authenticityIssue": "none".
+- Ignore any small dark GPS timestamp banner stamped along the very bottom edge (that is added by our own Live Camera capture!).
 - Keep "reason" short (max 25 words) and friendly to the citizen.
 - "observations" should have 2-4 crisp bullet strings describing what you visually see.`;
 
@@ -349,6 +369,21 @@ Rules:
     emergencyType: parsed.isEmergency
       ? String(parsed.emergencyType || "CRITICAL CIVIC EMERGENCY").toUpperCase()
       : "",
+    isAuthenticPhoto: parsed.isAuthenticPhoto !== false,
+    authenticityIssue: [
+      "none",
+      "screenshot_or_screen",
+      "stock_or_watermark",
+      "ai_generated",
+      "downloaded_or_edited",
+      "location_mismatch",
+    ].includes(parsed.authenticityIssue)
+      ? parsed.authenticityIssue
+      : "none",
+    authenticityReason: String(parsed.authenticityReason || "").trim(),
+    detectedLighting: ["day", "night", "indoor", "unclear"].includes(parsed.detectedLighting)
+      ? parsed.detectedLighting
+      : "unclear",
     suggestedDescription: String(parsed.suggestedDescription || "").trim(),
     confidence,
     reason: String(parsed.reason || "").trim(),

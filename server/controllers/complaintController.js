@@ -21,6 +21,7 @@ import {
 } from "../utils/scoreCalculator.js";
 import { resolveCoordinates } from "../utils/geoCoder.js";
 import { generateAiSummary } from "../utils/aiService.js";
+import { computeSha256, findRecycledPhoto } from "../utils/photoVerification.js";
 
 // Recognized legitimate Top-Level Domain (TLD) extensions
 export const VALID_TLDS = new Set([
@@ -547,6 +548,41 @@ export const createComplaint = async (req, res) => {
         ]
       : [];
 
+    // Phase 6: Server-side Photo Authenticity & Recycled-Hash Guard
+    const serverPhotoHash = computeSha256(safeImageUrl);
+    const incomingFingerprint = String(req.body.photoFingerprint || "").trim();
+    const incomingCaptureSource = ["live-camera", "gallery"].includes(req.body.photoCaptureSource)
+      ? req.body.photoCaptureSource
+      : "unknown";
+    const incomingTrustScore = typeof req.body.photoTrustScore === "number"
+      ? Math.max(0, Math.min(100, Math.round(req.body.photoTrustScore)))
+      : (incomingCaptureSource === "live-camera" ? 90 : 50);
+    const incomingTrustLevel = ["Verified Live", "Needs Review", "Suspicious"].includes(req.body.photoTrustLevel)
+      ? req.body.photoTrustLevel
+      : (incomingTrustScore >= 85 ? "Verified Live" : incomingTrustScore >= 50 ? "Needs Review" : "Suspicious");
+    const incomingFlags = Array.isArray(req.body.photoVerificationFlags)
+      ? req.body.photoVerificationFlags.map((f) => String(f)).slice(0, 12)
+      : [];
+
+    // Hard server-side check against exact or perceptually recycled photos (unless explicitly linked duplicate)
+    if (!isDuplicate && (serverPhotoHash || incomingFingerprint)) {
+      const recycled = await findRecycledPhoto({
+        sha256: serverPhotoHash,
+        dHash: incomingFingerprint,
+        lat: finalLat,
+        lng: finalLng,
+        ComplaintModel: Complaint,
+      });
+      if (recycled) {
+        return res.status(409).json({
+          success: false,
+          code: "RECYCLED_PHOTO",
+          message: `This photo was already submitted in complaint ${recycled.matchedComplaintId} (${recycled.similarity}% match). Please capture a fresh live photo at the issue location.`,
+          recycledMatch: recycled,
+        });
+      }
+    }
+
     const complaint = await Complaint.create({
       complaintId,
 
@@ -602,6 +638,15 @@ export const createComplaint = async (req, res) => {
         ? [{ action: aiTriage.recommendedAction, confidence: aiTriage.aiPowered ? 90 : 70, accepted: false }]
         : [],
       timeline: initialTimeline,
+
+      // Phase 6 Photo Authenticity & Anti-Fraud Metadata
+      photoCaptureSource: incomingCaptureSource,
+      photoHash: serverPhotoHash,
+      photoFingerprint: incomingFingerprint,
+      photoTrustScore: incomingTrustScore,
+      photoTrustLevel: incomingTrustLevel,
+      photoExif: req.body.photoExif && typeof req.body.photoExif === "object" ? req.body.photoExif : {},
+      photoVerificationFlags: incomingFlags,
     });
 
     // If submitted as duplicate anyway, link to parent complaint

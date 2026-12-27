@@ -10,6 +10,11 @@ import {
   STANDARD_CIVIC_CATALOG,
 } from "../utils/aiService.js";
 import { getActiveGeminiModel, getLastGeminiStatus, isGeminiConfigured } from "../utils/geminiClient.js";
+import {
+  computeSha256,
+  findRecycledPhoto,
+  evaluatePhotoAuthenticity,
+} from "../utils/photoVerification.js";
 
 // 0. AI Status Endpoint (lets frontend display live Gemini status)
 export const getAiStatus = async (req, res) => {
@@ -43,16 +48,37 @@ export const queryOfficerAssistant = async (req, res) => {
   }
 };
 
-// 1B. AI Vision Photo Analysis + Category/Department Verification & Auto-Correction
+// 1B. AI Vision Photo Analysis + Category Verification + 5-Layer Photo Authenticity & Anti-Fraud
 export const analyzeComplaintPhoto = async (req, res) => {
   try {
-    const { imageBase64, selectedCategory, selectedIssue } = req.body;
+    const {
+      imageBase64,
+      selectedCategory,
+      selectedIssue,
+      captureSource = "unknown",
+      exif = null,
+      dHash = "",
+      latitude = null,
+      longitude = null,
+      localHour = null,
+    } = req.body;
+
     if (!imageBase64) {
       return res.status(400).json({
         success: false,
         message: "Please provide imageBase64 for AI visual analysis.",
       });
     }
+
+    // 1. Compute SHA-256 hash & check MongoDB for recycled/reused photos across locations
+    const photoHash = computeSha256(imageBase64);
+    const recycledMatch = await findRecycledPhoto({
+      sha256: photoHash,
+      dHash,
+      lat: latitude,
+      lng: longitude,
+      ComplaintModel: Complaint,
+    });
 
     // Build merged catalog from MongoDB ServiceConfig + standard fallback catalog
     const dbServices = await ServiceConfig.find({ isActive: true }).lean().catch(() => []);
@@ -72,16 +98,42 @@ export const analyzeComplaintPhoto = async (req, res) => {
       }
     }
 
-    const analysis = await analyzeComplaintImage({
+    // 2. Run Gemini Vision (civic issue check + category/dept match + fake/screenshot/stock/lighting check)
+    const aiAnalysis = await analyzeComplaintImage({
       imageBase64,
       selectedCategory,
       selectedIssue,
       catalog: Array.from(catalogMap.values()),
+      localHour,
+    });
+
+    // 3. Evaluate all 5 authenticity layers and compute 0-100 Photo Trust Score
+    const authenticity = evaluatePhotoAuthenticity({
+      captureSource,
+      exif,
+      reportedLat: latitude,
+      reportedLng: longitude,
+      aiResult: aiAnalysis,
+      recycledMatch,
+      localHour,
     });
 
     return res.status(200).json({
       success: true,
-      analysis,
+      analysis: {
+        ...aiAnalysis,
+        photoHash,
+        photoFingerprint: dHash || "",
+        captureSource,
+        trustScore: authenticity.trustScore,
+        trustLevel: authenticity.trustLevel,
+        authenticityBlocked: authenticity.blocked,
+        blockType: authenticity.blockType,
+        blockReason: authenticity.blockReason,
+        verificationFlags: authenticity.flags,
+        exifSummary: authenticity.exifSummary,
+        recycledMatch: authenticity.recycledMatch,
+      },
     });
   } catch (error) {
     console.error("AI Photo Analysis Error:", error);
