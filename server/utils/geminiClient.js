@@ -3,14 +3,23 @@
 
 const DEFAULT_MODELS = [
   "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
   "gemini-2.0-flash",
   "gemini-1.5-flash",
 ];
 
+let lastGeminiError = null;
+let lastWorkingModel = null;
+
+export const getLastGeminiStatus = () => ({
+  lastWorkingModel,
+  lastGeminiError,
+});
+
 export const isGeminiConfigured = () => Boolean(process.env.GEMINI_API_KEY?.trim());
 
 export const getActiveGeminiModel = () =>
-  process.env.GEMINI_MODEL?.trim() || DEFAULT_MODELS[0];
+  lastWorkingModel || process.env.GEMINI_MODEL?.trim() || DEFAULT_MODELS[0];
 
 /**
  * Parse a data URL ("data:image/jpeg;base64,...") into a Gemini inlineData part.
@@ -131,8 +140,10 @@ export const callGemini = async ({
 
       if (!res.ok) {
         const errText = await res.text().catch(() => "");
-        console.warn(`Gemini model ${model} returned HTTP ${res.status}:`, errText.slice(0, 200));
-        // Retry next model only if model is not found / overloaded / unavailable
+        const sanitized = errText.replace(/AQ\.[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]+/g, "[REDACTED]").slice(0, 300);
+        lastGeminiError = { model, status: res.status, message: sanitized, at: new Date().toISOString() };
+        console.warn(`Gemini model ${model} returned HTTP ${res.status}:`, sanitized);
+        // Retry next model only if model is not found / overloaded / rate-limited
         if ([404, 429, 500, 503].includes(res.status)) {
           continue;
         }
@@ -147,11 +158,16 @@ export const callGemini = async ({
           .trim() || "";
 
       if (text) {
+        lastWorkingModel = model;
+        lastGeminiError = null;
         return { text, model };
       }
+      lastGeminiError = { model, status: 200, message: "Empty response from model", at: new Date().toISOString() };
     } catch (err) {
       clearTimeout(timer);
-      console.warn(`Gemini call failed on ${model}:`, err.name === "AbortError" ? "Timeout" : err.message);
+      const msg = err.name === "AbortError" ? "Timeout" : err.message;
+      lastGeminiError = { model, status: 0, message: msg, at: new Date().toISOString() };
+      console.warn(`Gemini call failed on ${model}:`, msg);
     }
   }
 

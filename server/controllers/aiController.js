@@ -9,15 +9,19 @@ import {
   processCitizenChat,
   STANDARD_CIVIC_CATALOG,
 } from "../utils/aiService.js";
-import { getActiveGeminiModel, isGeminiConfigured } from "../utils/geminiClient.js";
+import { getActiveGeminiModel, getLastGeminiStatus, isGeminiConfigured } from "../utils/geminiClient.js";
 
 // 0. AI Status Endpoint (lets frontend display live Gemini status)
 export const getAiStatus = async (req, res) => {
+  const key = process.env.GEMINI_API_KEY?.trim() || "";
   return res.status(200).json({
     success: true,
     aiEnabled: isGeminiConfigured(),
+    keyPrefix: key ? key.slice(0, 4) : null,
+    keyLength: key ? key.length : 0,
     provider: "Google Gemini",
     model: getActiveGeminiModel(),
+    ...getLastGeminiStatus(),
   });
 };
 
