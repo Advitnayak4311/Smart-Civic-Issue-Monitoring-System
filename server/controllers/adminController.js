@@ -495,7 +495,7 @@ export const getDepartmentPerformance = async (req, res) => {
 
       // Only include feedback from verified or closed complaints where the citizen actually provided rating/feedback
       const hasGenuineFeedback = (c.citizenVerified === "Yes" || c.citizenVerified === "No" || c.status === "Closed") &&
-                                 (c.citizenRating != null || (c.citizenComment && c.citizenComment.trim().length > 0) || (c.feedbackComments && c.feedbackComments.trim().length > 0));
+        (c.citizenRating != null || (c.citizenComment && c.citizenComment.trim().length > 0) || (c.feedbackComments && c.feedbackComments.trim().length > 0));
 
       if (hasGenuineFeedback) {
         const ratingVal = Number(c.citizenRating) || (c.citizenVerified === "Yes" ? 5 : (c.citizenVerified === "No" ? 2 : null));
@@ -524,7 +524,7 @@ export const getDepartmentPerformance = async (req, res) => {
         const createdDate = new Date(c.createdAt).getTime();
         const resolvedDate = new Date(c.completedAt || c.closedAt || c.updatedAt).getTime();
         const resolutionHours = Math.max(0.5, (resolvedDate - createdDate) / (1000 * 60 * 60));
-        
+
         d.totalResolutionDays += resolutionHours / 24;
 
         if (resolutionHours <= slaLimit) {
@@ -641,7 +641,7 @@ export const testEmailApi = async (req, res) => {
   try {
     const { targetEmail } = req.body;
     const recipient = targetEmail || process.env.EMAIL_USER || "attendancesystemcec@gmail.com";
-    
+
     const result = await sendEmail({
       to: recipient,
       subject: "🔔 Smart Civic Portal - Live SMTP Email Verification Test",
@@ -657,16 +657,21 @@ export const testEmailApi = async (req, res) => {
       `,
     });
 
-    if (result && result.success) {
+    if (result && result.success && result.liveSent) {
       return res.status(200).json({
         success: true,
-        message: `Live test email dispatched successfully to ${recipient}`,
+        liveSent: true,
+        provider: result.provider,
+        message: `Live test email dispatched successfully to ${recipient} via ${result.provider}`,
         messageId: result.messageId,
       });
     } else {
-      return res.status(500).json({
+      return res.status(result?.mode === "console" ? 503 : 500).json({
         success: false,
-        message: `Email dispatch failed: ${result?.error || 'Unknown error'}`,
+        liveSent: false,
+        provider: result?.provider || "none",
+        mode: result?.mode || "error",
+        message: `Email NOT sent: ${result?.error || "Unknown error"}`,
       });
     }
   } catch (error) {
